@@ -13,6 +13,8 @@ DB = os.environ.get('DB_PATH', 'contacts.db')
 ALLOWED_HOSTS = {x.strip().lower() for x in os.environ.get('ALLOWED_HOSTS', '').split(',') if x.strip()}
 SUPABASE_URL = os.environ.get('SUPABASE_URL', '').strip().rstrip('/')
 SUPABASE_KEY = os.environ.get('SUPABASE_SERVICE_ROLE_KEY', '').strip()
+SUPABASE_ANON_KEY = os.environ.get('SUPABASE_ANON_KEY', '').strip()
+ADMIN_EMAIL = os.environ.get('ADMIN_EMAIL', '').strip().lower()
 SUPABASE_TABLE = os.environ.get('SUPABASE_TABLE', 'scan_results').strip() or 'scan_results'
 USE_SUPABASE = bool(SUPABASE_URL and SUPABASE_KEY)
 WA_HOSTS = {'wa.me', 'api.whatsapp.com', 'www.whatsapp.com', 'whatsapp.com', 'web.whatsapp.com'}
@@ -44,10 +46,11 @@ def sb_insert(row):
     r.raise_for_status()
 
 
-def sb_list(limit=500, offset=0):
-    r = requests.get(sb_endpoint(), headers=sb_headers(),
-                     params={'select': '*', 'order': 'id.desc',
-                             'limit': limit, 'offset': offset}, timeout=20)
+def sb_list(limit=500, offset=0, user_id=None):
+    params = {'select': '*', 'order': 'id.desc', 'limit': limit, 'offset': offset}
+    if user_id:
+        params['user_id'] = f'eq.{user_id}'
+    r = requests.get(sb_endpoint(), headers=sb_headers(), params=params, timeout=20)
     r.raise_for_status()
     return r.json()
 
@@ -64,8 +67,8 @@ def sb_count(filters=None):
         return len(r.json())
 
 
-def save_result(source, final, status, title, phone, message, details, batch, attempt):
-    row = {'source_url': source, 'final_url': final or '', 'status': status or '',
+def save_result(source, final, status, title, phone, message, details, batch, attempt, user_id=None):
+    row = {'user_id': user_id, 'source_url': source, 'final_url': final or '', 'status': status or '',
            'title': title or '', 'phone': phone or '', 'message': message or '',
            'details': details or '', 'batch_id': batch or '', 'attempt': int(attempt)}
     if USE_SUPABASE:
@@ -268,97 +271,266 @@ DASH = '''<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name=
 <div class="formbox"><b>Analyser un lien</b><form class="formrow" method="post" action="{{url_for('scan')}}"><input type="url" name="url" placeholder="https://ton-domaine-autorise.com/lien" required><input type="number" name="attempts" min="1" max="50" value="20" style="width:90px" aria-label="Maximum de tentatives (50)"><button>Analyser jusqu'au doublon</button></form><div class="notice">V6 effectue jusqu’à 50 tentatives par lot et s’arrête dès qu’un numéro se répète dans le lot. Tous les résultats uniques sont conservés dans l’historique. Elle suit jusqu'à 6 redirections HTTP/HTML et repère les liens WhatsApp explicites (wa.me, api.whatsapp.com/send…). Il extrait uniquement le numéro et le texte encodés dans le lien click-to-chat. Il ne lit aucun message privé, n'envoie rien et n'exécute pas de JavaScript. Utilise uniquement des domaines que tu possèdes ou que tu es autorisé à analyser.</div></div>
 <input class="search" id="q" placeholder="Rechercher un numéro, un message ou un domaine…" oninput="filterRows()"><div class="panel"><table id="t"><thead><tr><th>Numéro WhatsApp</th><th>Message prérempli</th><th>Statut</th></tr></thead><tbody>{% for r in rows %}<tr><td class="phone">{% if r.phone %}<a class="phone" href="https://wa.me/{{r.phone|replace('+','')}}?text={{r.message|urlencode}}" target="_blank" rel="noopener">{{r.phone}}</a>{% else %}—{% endif %}</td><td class="message">{{r.message or '—'}}</td><td class="status">{{r.status}}</td></tr>{% else %}<tr><td colspan="3">Aucune analyse pour le moment.</td></tr>{% endfor %}</tbody></table></div>{% for m in get_flashed_messages() %}<div class="flash">{{m}}</div>{% endfor %}</main><script>function filterRows(){let q=document.getElementById('q').value.toLowerCase();document.querySelectorAll('#t tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(q)?'':'none')}</script></body></html>'''
 
-@app.route('/login', methods=['GET', 'POST'])
-def login():
-    if request.method == 'POST':
-        if check_password_hash(PASSWORD_HASH, request.form.get('password', '')):
-            session['ok'] = True
+
+def get_user():
+    return session.get('user')
+
+def is_admin():
+    u = get_user() or {}
+    return bool(ADMIN_EMAIL and (u.get('email') or '').lower() == ADMIN_EMAIL)
+
+def require_user(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if not get_user():
+            return redirect(url_for('login'))
+        return fn(*args, **kwargs)
+    return wrapped
+
+def require_admin(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if not get_user():
+            return redirect(url_for('login'))
+        if not is_admin():
+            flash("Accès réservé à l'administrateur.")
             return redirect(url_for('home'))
-        flash('Mot de passe incorrect.')
-    return render_template_string(LOGIN)
+        return fn(*args, **kwargs)
+    return wrapped
+
+def auth_user(access_token):
+    if not (SUPABASE_URL and SUPABASE_ANON_KEY and access_token):
+        return None
+    r = requests.get(SUPABASE_URL + '/auth/v1/user',
+        headers={'apikey': SUPABASE_ANON_KEY, 'Authorization': 'Bearer ' + access_token},
+        timeout=15)
+    if r.status_code != 200:
+        return None
+    return r.json()
+
+def upsert_profile(user):
+    meta = user.get('user_metadata') or {}
+    data = {'user_id': user['id'], 'email': user.get('email', ''),
+            'discord_id': str(meta.get('discord_id') or '')[:64]}
+    r = requests.post(SUPABASE_URL + '/rest/v1/user_profiles',
+        headers={**sb_headers('resolution=merge-duplicates,return=minimal')},
+        json=data, timeout=15)
+    r.raise_for_status()
+
+def update_presence():
+    u = get_user()
+    if not u or not SUPABASE_URL or not SUPABASE_KEY:
+        return
+    try:
+        requests.post(SUPABASE_URL + '/rest/v1/user_presence',
+            headers=sb_headers('resolution=merge-duplicates,return=minimal'),
+            json={'user_id':u['id'], 'email':u.get('email',''),
+                  'last_seen':__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()},
+            timeout=10).raise_for_status()
+    except requests.RequestException:
+        app.logger.exception('Presence update failed')
+
+LOGIN_AUTH = r"""<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LinkScope V6</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0e18;color:#fff;font:15px system-ui}.box{width:min(92%,410px);background:#161e31;padding:26px;border:1px solid #253047;border-radius:16px}input,button{box-sizing:border-box;width:100%;padding:13px;margin-top:11px;border-radius:8px;border:1px solid #34425d;background:#0f1627;color:#fff}button{background:#315fc0;cursor:pointer}.google{background:#fff;color:#222}.muted{color:#9aa8bf;font-size:12px}a{color:#8db5ff}</style>
+<div class="box"><h2>LinkScope V6</h2><p class="muted">Connexion ou création de compte client</p>
+<input id="email" type="email" placeholder="Adresse e-mail"><input id="password" type="password" placeholder="Mot de passe">
+<input id="discord" placeholder="ID Discord (obligatoire à l'inscription)">
+<button onclick="login()">Se connecter</button><button onclick="signup()">Créer mon compte</button><button class="google" onclick="google()">Continuer avec Google</button>
+<p><a href="#" onclick="forgot();return false">Mot de passe oublié ?</a></p><p id="msg" class="muted"></p></div>
+<script>
+const sb=window.supabase.createClient({{url|tojson}},{{key|tojson}});
+async function finish(session){if(!session){msg("Confirme ton e-mail puis reconnecte-toi.");return;}let r=await fetch('/auth/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({access_token:session.access_token})});location.href=r.ok?'/':'/login';}
+function msg(t){document.getElementById('msg').textContent=t;}
+async function login(){let {data,error}=await sb.auth.signInWithPassword({email:email.value,password:password.value});if(error)msg(error.message);else finish(data.session);}
+async function signup(){if(!discord.value.trim()){msg("Ton ID Discord est obligatoire.");return;}let {data,error}=await sb.auth.signUp({email:email.value,password:password.value,options:{data:{discord_id:discord.value.trim()}}});if(error)msg(error.message);else if(data.session)finish(data.session);else msg("Compte créé. Vérifie tes e-mails pour confirmer l'inscription.");}
+async function google(){let {error}=await sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin+'/auth/callback'}});if(error)msg(error.message);}
+async function forgot(){if(!email.value){msg("Entre ton e-mail d'abord.");return;}let {error}=await sb.auth.resetPasswordForEmail(email.value,{redirectTo:location.origin+'/reset-password'});msg(error?error.message:"Si le compte existe, un lien vient d'être envoyé.");}
+</script></html>"""
+
+RESET_AUTH = r"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script><style>body{background:#0b0e18;color:white;font:15px system-ui;display:grid;place-items:center;min-height:100vh}.box{background:#161e31;padding:25px;border-radius:15px}input,button{display:block;padding:12px;margin:12px;width:280px}</style><div class="box"><h2>Nouveau mot de passe</h2><input id="pw" type="password" placeholder="Nouveau mot de passe"><button onclick="save()">Enregistrer</button><p id="msg"></p></div><script>
+const sb=window.supabase.createClient({{url|tojson}},{{key|tojson}});
+async function save(){let {error}=await sb.auth.updateUser({password:pw.value});msg.textContent=error?error.message:"Mot de passe modifié. Reconnecte-toi.";}
+</script>"""
+
+CLIENT_PAGE = r"""<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{background:#0b0e18;color:#fff;font:14px system-ui;margin:0}.wrap{max-width:950px;margin:30px auto;padding:12px}.box{background:#161e31;border:1px solid #253047;border-radius:14px;padding:17px;margin:12px 0}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px;border-bottom:1px solid #34425d;vertical-align:top}a{color:#19d4a3}.muted{color:#9aa8bf;font-size:12px}.msg{overflow-wrap:anywhere}</style><main class="wrap"><div class="box"><b>LinkScope V6 · Espace client</b><p class="muted">{{user.email}} · Discord : {{discord or 'Non renseigné'}}</p><a href="/logout">Déconnexion</a></div><div class="box"><b>Mes résultats attribués</b><p class="muted">Tu peux ouvrir les numéros dans WhatsApp. L'analyse et l'administration sont réservées à l'administrateur.</p><table><tr><th>Numéro</th><th>Message</th><th>Statut</th></tr>{% for r in rows %}<tr><td>{% if r.phone %}<a target="_blank" rel="noopener" href="https://wa.me/{{r.phone|replace('+','')}}?text={{r.message|urlencode}}">{{r.phone}}</a>{% else %}—{% endif %}</td><td class="msg">{{r.message or '—'}}</td><td>{{r.status}}</td></tr>{% else %}<tr><td colspan="3">Aucun résultat attribué pour le moment.</td></tr>{% endfor %}</table></div></main></html>"""
+
+ADMIN_PAGE = r"""<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+body{background:#0b0e18;color:#fff;font:14px system-ui;margin:0}.wrap{max-width:1400px;margin:25px auto;padding:12px}.box{background:#161e31;border:1px solid #253047;border-radius:14px;padding:16px;margin:12px 0}.menu{font-size:23px;background:#243451;color:white;border:0;padding:7px 13px;border-radius:8px}.drawer{display:none;background:#111a2b;padding:12px}.drawer.show{display:block}.drawer a{display:block;color:#9fc0ff;padding:8px}.top{display:flex;justify-content:space-between;align-items:center}.muted{color:#9aa8bf;font-size:12px}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.num{font-size:24px;font-weight:bold}table{border-collapse:collapse;width:100%;min-width:650px}td,th{text-align:left;padding:10px;border-bottom:1px solid #34425d;vertical-align:top}input,select{background:#0f1627;color:white;padding:9px;border:1px solid #34425d;border-radius:7px}button,.btn{background:#315fc0;color:white;border:0;padding:10px;border-radius:7px}a{color:#8db5ff}.scroll{overflow:auto}.form{display:flex;gap:7px;flex-wrap:wrap}@media(max-width:700px){.cards{grid-template-columns:repeat(2,1fr)}}
+</style><main class="wrap"><div class="top"><div><b>LinkScope V6 · Administration</b><p class="muted">{{user.email}}</p></div><div><button class="menu" onclick="drawer.classList.toggle('show')">☰</button> <a href="/logout">Déconnexion</a></div></div><nav id="drawer" class="drawer"><a href="#users">Utilisateurs connectés</a><a href="#scan">Analyse</a><a href="#results">Attribution des résultats</a></nav>
+<section class="cards"><div class="box">Clients<div class="num">{{users|length}}</div></div><div class="box">En ligne<div class="num">{{online}}</div></div><div class="box">Résultats<div class="num">{{total}}</div></div><div class="box">WhatsApp<div class="num">{{wa}}</div></div></section>
+<section id="users" class="box"><h3>Utilisateurs / présence</h3><div class="scroll"><table><tr><th>E-mail</th><th>ID Discord</th><th>Statut</th><th>Dernière activité</th></tr>{% for u in users %}<tr><td>{{u.email}}</td><td>{{u.discord_id or '—'}}</td><td>{{'En ligne' if u.online else 'Hors ligne'}}</td><td>{{u.last_seen or '—'}}</td></tr>{% else %}<tr><td colspan="4">Aucun client.</td></tr>{% endfor %}</table></div></section>
+<section id="scan" class="box"><h3>Analyser un lien</h3><form class="form" method="post" action="/scan"><input type="url" name="url" placeholder="Lien à analyser" required style="flex:1"><input type="number" name="attempts" value="5" min="1" max="50"><button>Analyser</button></form></section>
+<section id="results" class="box"><h3>Attribuer les résultats</h3><div class="scroll"><table><tr><th>ID</th><th>Numéro</th><th>Message</th><th>Client</th><th>Action</th></tr>{% for r in rows %}<tr><td>{{r.id}}</td><td>{{r.phone or '—'}}</td><td>{{r.message or '—'}}</td><td>{{r.assigned or 'Non attribué'}}</td><td><form class="form" method="post" action="/assign/{{r.id}}"><select name="user_id"><option value="">Non attribué</option>{% for u in users %}<option value="{{u.user_id}}" {{'selected' if r.user_id==u.user_id else ''}}>{{u.email}}</option>{% endfor %}</select><button>OK</button></form></td></tr>{% endfor %}</table></div></section>{% for m in get_flashed_messages() %}<p>{{m}}</p>{% endfor %}</main></html>"""
+
+@app.route('/login')
+def login():
+    if get_user():
+        return redirect(url_for('home'))
+    return render_template_string(LOGIN_AUTH, url=SUPABASE_URL, key=SUPABASE_ANON_KEY)
+
+@app.post('/auth/session')
+def auth_session():
+    data = request.get_json(silent=True) or {}
+    user = auth_user(data.get('access_token', ''))
+    if not user or not user.get('id') or not user.get('email'):
+        return {'error':'Session invalide'}, 401
+    session.clear()
+    session['user'] = {'id':user['id'], 'email':user['email']}
+    session['access_token'] = data.get('access_token')
+    try:
+        upsert_profile(user)
+    except requests.RequestException:
+        app.logger.exception('Profile upsert failed')
+        return {'error':'Profil non enregistré. Vérifie Supabase.'}, 503
+    update_presence()
+    return {'ok':True}
+
+@app.get('/auth/callback')
+def auth_callback():
+    return """<!doctype html><meta charset="utf-8"><p>Connexion en cours…</p><script>
+(async()=>{const p=new URLSearchParams(location.hash.slice(1));let token=p.get('access_token');if(!token){document.body.textContent='Connexion non finalisée. Retourne à la page de connexion.';return;}let r=await fetch('/auth/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({access_token:token})});location.href=r.ok?'/':'/login';})();
+</script>"""
+
+@app.get('/reset-password')
+def reset_password():
+    return render_template_string(RESET_AUTH, url=SUPABASE_URL, key=SUPABASE_ANON_KEY)
 
 @app.route('/')
-@login_required
+@require_user
 def home():
+    update_presence()
+    if is_admin():
+        return redirect(url_for('admin'))
+    return redirect(url_for('client'))
+
+@app.get('/client')
+@require_user
+def client():
+    update_presence()
+    uid = get_user()['id']
     try:
-        rows = fetch_results(500)
-        total, wa_count, phone_count, msg_count = count_results()
-    except Exception as e:
-        flash("Erreur Supabase : vérifie les variables et la table scan_results. " + str(e)[:160])
-        rows, total, wa_count, phone_count, msg_count = [], 0, 0, 0, 0
-    return render_template_string(DASH, rows=rows, total=total, wa_count=wa_count,
-                                  phone_count=phone_count, msg_count=msg_count)
+        rows = sb_list(500, 0, uid) if USE_SUPABASE else []
+        p = requests.get(SUPABASE_URL+'/rest/v1/user_profiles',
+            headers=sb_headers(), params={'select':'discord_id','user_id':'eq.'+uid,'limit':1}, timeout=15)
+        p.raise_for_status()
+        profile = p.json()
+        discord = profile[0].get('discord_id','') if profile else ''
+    except requests.RequestException:
+        app.logger.exception('Client data read failed')
+        rows, discord = [], ''
+        flash('Erreur de chargement des données.')
+    return render_template_string(CLIENT_PAGE, rows=rows, discord=discord, user=get_user())
+
+@app.get('/admin')
+@require_admin
+def admin():
+    update_presence()
+    try:
+        pr = requests.get(SUPABASE_URL+'/rest/v1/user_profiles', headers=sb_headers(),
+            params={'select':'user_id,email,discord_id,created_at','order':'created_at.desc','limit':500}, timeout=15)
+        pr.raise_for_status()
+        users = pr.json()
+        pres = requests.get(SUPABASE_URL+'/rest/v1/user_presence', headers=sb_headers(),
+            params={'select':'user_id,last_seen','limit':1000}, timeout=15)
+        pres.raise_for_status()
+        last = {x['user_id']:x.get('last_seen') for x in pres.json()}
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        for u in users:
+            u['last_seen'] = last.get(u['user_id'])
+            try:
+                dt = datetime.fromisoformat(u['last_seen'].replace('Z','+00:00'))
+                u['online'] = (now-dt).total_seconds() < 120
+            except Exception:
+                u['online'] = False
+        rows = sb_list(500)
+        names = {u['user_id']:u['email'] for u in users}
+        for r in rows:
+            r['assigned'] = names.get(r.get('user_id'), '')
+        total = sb_count()
+        wa = sb_count({'status':'eq.WhatsApp détecté'})
+    except requests.RequestException:
+        app.logger.exception('Admin panel read failed')
+        users, rows, total, wa = [], [], 0, 0
+        flash('Erreur Supabase : vérifie les tables et les clés Render.')
+    return render_template_string(ADMIN_PAGE, users=users, rows=rows, total=total,
+        wa=wa, online=sum(1 for u in users if u['online']), user=get_user())
 
 @app.post('/scan')
-@login_required
+@require_admin
 def scan():
-    source = request.form.get('url', '').strip()
-    try:
-        attempts = int(request.form.get('attempts', '5'))
-    except (TypeError, ValueError):
-        attempts = 5
-    attempts = max(1, min(attempts, 50))
+    source = request.form.get('url','').strip()
+    try: attempts = max(1,min(int(request.form.get('attempts','5')),50))
+    except (ValueError,TypeError): attempts=5
     import uuid, time
-    batch_id = uuid.uuid4().hex[:12]
-    successes = 0
-    seen_phones = set()
-    stopped_on_duplicate = False
-    for number in range(1, attempts + 1):
+    batch_id=uuid.uuid4().hex[:12]; successes=0; seen=set(); stopped=False
+    for number in range(1,attempts+1):
         try:
-            final, title, phone, message, status, details = scan_link(source)
-            normalized_phone = re.sub(r'\D', '', phone)
-            if normalized_phone and normalized_phone in seen_phones:
-                save_result(source, final, 'Doublon — arrêt du lot', title, phone,
-                            message, 'Numéro déjà rencontré dans ce lot ; arrêt automatique.',
-                            batch_id, number)
-                stopped_on_duplicate = True
-                break
-            if normalized_phone:
-                seen_phones.add(normalized_phone)
-            if phone or message:
-                successes += 1
-            save_result(source, final, status, title, phone, message, details, batch_id, number)
+            final,title,phone,message,status,details=scan_link(source)
+            normalized=re.sub(r'\D','',phone)
+            if normalized and normalized in seen:
+                save_result(source,final,'Doublon — arrêt du lot',title,phone,message,
+                    'Numéro déjà rencontré dans ce lot ; arrêt automatique.',batch_id,number)
+                stopped=True; break
+            if normalized: seen.add(normalized)
+            if phone or message: successes+=1
+            save_result(source,final,status,title,phone,message,details,batch_id,number)
         except Exception as e:
-            try:
-                save_result(source, '', 'Erreur', '', '', '', str(e)[:250], batch_id, number)
-            except Exception:
-                app.logger.exception('Impossible de sauvegarder le résultat')
-        if number < attempts:
-            time.sleep(0.4)
-    flash(f'Lot {batch_id} terminé : {number} tentative(s), {successes} résultat(s) unique(s).' + (' Arrêt au premier doublon.' if stopped_on_duplicate else ' Limite du lot atteinte.'))
-    return redirect(url_for('home'))
+            try: save_result(source,'','Erreur','','','',str(e)[:250],batch_id,number)
+            except Exception: app.logger.exception('Save failed')
+        if number<attempts: time.sleep(.4)
+    flash(f'Lot {batch_id} terminé : {number} tentative(s), {successes} résultat(s).' + (' Arrêt au doublon.' if stopped else ''))
+    return redirect(url_for('admin'))
+
+@app.post('/assign/<int:result_id>')
+@require_admin
+def assign(result_id):
+    uid=(request.form.get('user_id') or '').strip() or None
+    if uid:
+        check=requests.get(SUPABASE_URL+'/rest/v1/user_profiles',headers=sb_headers(),
+            params={'select':'user_id','user_id':'eq.'+uid,'limit':1},timeout=15)
+        check.raise_for_status()
+        if not check.json():
+            flash('Client introuvable.')
+            return redirect(url_for('admin'))
+    r=requests.patch(sb_endpoint(),headers=sb_headers('return=minimal'),
+        params={'id':'eq.'+str(result_id)},json={'user_id':uid},timeout=15)
+    r.raise_for_status()
+    flash('Attribution enregistrée.')
+    return redirect(url_for('admin'))
 
 @app.route('/export.csv')
-@login_required
+@require_admin
 def export():
     try:
-        if USE_SUPABASE:
-            rows, offset = [], 0
-            while True:
-                page = sb_list(limit=1000, offset=offset)
-                rows.extend(page)
-                if len(page) < 1000: break
-                offset += 1000
-        else:
-            with db() as c:
-                rows = [dict(r) for r in c.execute(
-                    'SELECT source_url,final_url,phone,message,status,details,batch_id,attempt,created_at FROM scan_results ORDER BY id DESC').fetchall()]
+        rows=[]
+        offset=0
+        while True:
+            page=sb_list(1000,offset)
+            rows.extend(page)
+            if len(page)<1000: break
+            offset+=1000
     except Exception as e:
-        return Response('Erreur export : ' + str(e)[:200], status=503)
-    out = io.StringIO()
-    writer = csv.writer(out)
+        return Response('Erreur export : '+str(e)[:200],status=503)
+    out=io.StringIO(); writer=csv.writer(out)
     writer.writerow(['source_url','final_url','whatsapp_phone','prefilled_message','status','details','batch_id','attempt','created_at'])
     for r in rows:
-        writer.writerow([r.get('source_url',''),r.get('final_url',''),r.get('phone',''),
-                         r.get('message',''),r.get('status',''),r.get('details',''),
-                         r.get('batch_id',''),r.get('attempt',''),r.get('created_at','')])
-    return Response('\ufeff' + out.getvalue(), mimetype='text/csv',
-                    headers={'Content-Disposition':'attachment; filename=linkscope_v6.csv'})
+        writer.writerow([r.get(k,'') for k in ['source_url','final_url','phone','message','status','details','batch_id','attempt','created_at']])
+    return Response('\ufeff'+out.getvalue(),mimetype='text/csv',
+        headers={'Content-Disposition':'attachment; filename=linkscope_v6.csv'})
 
 @app.route('/logout')
 def logout():
     session.clear()
     return redirect(url_for('login'))
 
+@app.after_request
+def secure_headers(response):
+    response.headers['Cache-Control']='no-store'
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['X-Frame-Options']='DENY'
+    return response
+
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', '5000')))
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT','5000')))
