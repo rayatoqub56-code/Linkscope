@@ -142,6 +142,25 @@ def validate_url(url, allow_whatsapp=False):
     return url
 
 
+def fix_encoding(text):
+    """Répare les textes UTF-8 interprétés à tort comme du latin-1."""
+    if not text:
+        return text
+
+    markers = ("Ã", "Â", "â€", "ðŸ")
+    if not any(marker in text for marker in markers):
+        return text
+
+    try:
+        fixed = text.encode("latin-1").decode("utf-8")
+        if fixed.count("�") <= text.count("�"):
+            return fixed
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+
+    return text
+
+
 def parse_whatsapp_url(url):
     """Only extract data explicitly encoded in a WhatsApp click-to-chat URL."""
     p = urlparse(url)
@@ -154,7 +173,7 @@ def parse_whatsapp_url(url):
         phone = p.path.strip('/').split('/')[0]
     else:
         phone = (query.get('phone') or [''])[0]
-    message = (query.get('text') or [''])[0]
+    message = fix_encoding((query.get('text') or [''])[0])
     phone = re.sub(r'[^0-9+]', '', phone)
     message = message.replace('\r', ' ').replace('\n', ' ').strip()
     if phone and not re.fullmatch(r'\+?\d{7,15}', phone):
@@ -209,7 +228,7 @@ def scan_link(source_url):
                 raw += chunk
                 if len(raw) > MAX_BYTES:
                     raise ValueError('Page trop volumineuse (limite 1,5 Mo).')
-            soup = BeautifulSoup(raw, 'html.parser')
+            soup = BeautifulSoup(raw, 'html.parser', from_encoding='utf-8')
             if soup.title:
                 title = soup.title.get_text(' ', strip=True)[:250]
             # Inspect only explicit anchors to WhatsApp click-to-chat endpoints.
