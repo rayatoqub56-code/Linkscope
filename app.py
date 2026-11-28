@@ -21,21 +21,22 @@ def db():
     return c
 
 with db() as c:
-    c.execute('''CREATE TABLE IF NOT EXISTS scans(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, source_url TEXT UNIQUE,
+    # V4 stores every attempt separately: the same source URL may yield
+    # a different authorized click-to-chat destination on each visit.
+    c.execute("""CREATE TABLE IF NOT EXISTS scan_results(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, source_url TEXT NOT NULL,
         final_url TEXT DEFAULT '', status TEXT, title TEXT DEFAULT '',
-        phone TEXT DEFAULT '', message TEXT DEFAULT '', details TEXT DEFAULT '')''')
-    # Upgrade an existing V2 database without losing previous scans.
-    cols = {r[1] for r in c.execute('PRAGMA table_info(scans)').fetchall()}
-    for name, declaration in [('source_url', "TEXT DEFAULT ''"), ('final_url', "TEXT DEFAULT ''"),
-                              ('phone', "TEXT DEFAULT ''"), ('message', "TEXT DEFAULT ''"),
-                              ('details', "TEXT DEFAULT ''")]:
-        if name not in cols:
-            c.execute(f'ALTER TABLE scans ADD COLUMN {name} {declaration}')
-    # Carry over V2 rows when upgrading its database.
-    cols = {r[1] for r in c.execute('PRAGMA table_info(scans)').fetchall()}
-    if 'url' in cols:
-        c.execute("UPDATE scans SET source_url=url, final_url=url WHERE (source_url IS NULL OR source_url='') AND url IS NOT NULL")
+        phone TEXT DEFAULT '', message TEXT DEFAULT '', details TEXT DEFAULT '',
+        batch_id TEXT DEFAULT '', attempt INTEGER DEFAULT 1,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    # Import the previous V2/V3 history once, preserving existing records.
+    old_tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if 'scans' in old_tables:
+        already = c.execute('SELECT COUNT(*) FROM scan_results').fetchone()[0]
+        if already == 0:
+            old_cols = {r[1] for r in c.execute('PRAGMA table_info(scans)').fetchall()}
+            if {'source_url','final_url','phone','message','status'}.issubset(old_cols):
+                c.execute("INSERT INTO scan_results(source_url,final_url,status,title,phone,message,details) SELECT COALESCE(source_url,''),COALESCE(final_url,''),status,COALESCE(title,''),COALESCE(phone,''),COALESCE(message,''),COALESCE(details,'') FROM scans")
 
 
 def login_required(fn):
@@ -93,7 +94,7 @@ def scan_link(source_url):
     current = source_url
     visited = set()
     session_http = requests.Session()
-    session_http.headers.update({'User-Agent': 'LinkScope/3.0 (authorized link inspection)'})
+    session_http.headers.update({'User-Agent': 'LinkScope/4.0 (authorized link inspection)'})
     title = ''
     found = None
     details = []
@@ -164,13 +165,13 @@ def scan_link(source_url):
         return current, title, found['phone'], found['message'], 'WhatsApp détecté', ' '.join(details)
     return current, title, '', '', 'Aucun lien WhatsApp trouvé', 'Aucun lien click-to-chat WhatsApp explicite détecté. Les redirections JavaScript ne sont pas exécutées.'
 
-LOGIN = '''<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connexion</title><style>body{background:#0b0e18;color:#fff;font:15px system-ui;display:grid;place-items:center;min-height:100vh;margin:0}.box{background:#161e31;padding:28px;border:1px solid #253047;border-radius:16px;width:min(90%,380px)}input,button{width:100%;padding:13px;margin-top:12px;border-radius:8px;border:1px solid #34425d;background:#0f1627;color:#fff}button{background:#315fc0}</style><div class="box"><h2>LinkScope V3</h2><p>Connexion privée</p><form method="post"><input type="password" name="password" placeholder="Mot de passe" required><button>Se connecter</button></form>{% for m in get_flashed_messages() %}<p>{{m}}</p>{% endfor %}</div></html>'''
+LOGIN = '''<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connexion</title><style>body{background:#0b0e18;color:#fff;font:15px system-ui;display:grid;place-items:center;min-height:100vh;margin:0}.box{background:#161e31;padding:28px;border:1px solid #253047;border-radius:16px;width:min(90%,380px)}input,button{width:100%;padding:13px;margin-top:12px;border-radius:8px;border:1px solid #34425d;background:#0f1627;color:#fff}button{background:#315fc0}</style><div class="box"><h2>LinkScope V4</h2><p>Connexion privée</p><form method="post"><input type="password" name="password" placeholder="Mot de passe" required><button>Se connecter</button></form>{% for m in get_flashed_messages() %}<p>{{m}}</p>{% endfor %}</div></html>'''
 
-DASH = '''<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LinkScope V3</title><style>
+DASH = '''<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LinkScope V4</title><style>
 :root{color-scheme:dark;--bg:#0b0e18;--panel:#161e31;--line:#253047;--muted:#9aa8bf;--blue:#69a0ff;--green:#16c79a;--purple:#a477ff}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f4f7ff;font:14px Inter,system-ui,Arial}.wrap{max-width:1450px;margin:32px auto;padding:0 22px}.top{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);padding-bottom:18px;margin-bottom:20px}.pill{display:inline-block;background:#102d2b;color:#19d4a3;padding:9px 13px;border-radius:22px;font-size:12px}.muted,.notice{color:var(--muted);font-size:12px;line-height:1.55}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:13px;margin:20px 0}.card,.formbox,.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:17px}.label{color:#aab7cb;font-size:12px}.num{font-size:25px;font-weight:750;margin-top:5px}.green{color:var(--green)}.violet{color:var(--purple)}input{background:#0f1627;color:white;border:1px solid #2c3a55;border-radius:8px;padding:13px;min-width:0}.formrow{display:flex;gap:8px;margin-top:12px}.formrow input{flex:1}button,.btn{background:#1b263c;color:#eaf0ff;border:1px solid #2c3a55;padding:11px 15px;border-radius:8px;text-decoration:none;cursor:pointer}.formrow button{background:#315fc0}.search{width:100%;margin:12px 0}.notice{margin-top:12px}.flash{padding:10px;background:#253047;border-radius:8px;margin:10px 0}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:13px;border-bottom:1px solid var(--line);vertical-align:top}th{color:#aab7cb;font-size:12px}td a{color:var(--blue)}.message{max-width:430px;line-height:1.5;overflow-wrap:anywhere}.phone{white-space:nowrap;color:#19d4a3;font-weight:700}.status{white-space:nowrap;color:#aab7cb}@media(max-width:850px){.wrap{padding:0 12px}.cards{grid-template-columns:repeat(2,1fr)}.formrow,.top{align-items:stretch;flex-direction:column}.panel{overflow:auto}table{min-width:850px}}
-</style></head><body><main class="wrap"><div class="top"><div><div class="pill">● LinkScope V3 · Détection des liens WhatsApp</div><p class="muted">Analyse de liens autorisés · Extraction des données préremplies des liens click-to-chat</p></div><div><a class="btn" href="{{url_for('export')}}">Export CSV</a> <a class="btn" href="{{url_for('logout')}}">Déconnexion</a></div></div>
+</style></head><body><main class="wrap"><div class="top"><div><div class="pill">● LinkScope V4 · Analyse multi-tentatives WhatsApp</div><p class="muted">Analyse de liens autorisés · Extraction des données préremplies des liens click-to-chat</p></div><div><a class="btn" href="{{url_for('export')}}">Export CSV</a> <a class="btn" href="{{url_for('logout')}}">Déconnexion</a></div></div>
 <div class="cards"><div class="card"><div class="label">Liens analysés</div><div class="num">{{total}}</div></div><div class="card"><div class="label">WhatsApp détectés</div><div class="num green">{{wa_count}}</div></div><div class="card"><div class="label">Numéros trouvés</div><div class="num violet">{{phone_count}}</div></div><div class="card"><div class="label">Messages préremplis</div><div class="num">{{msg_count}}</div></div></div>
-<div class="formbox"><b>Analyser un lien</b><form class="formrow" method="post" action="{{url_for('scan')}}"><input type="url" name="url" placeholder="https://ton-domaine-autorise.com/lien" required><button>Analyser le lien</button></form><div class="notice">V3 suit jusqu'à 6 redirections HTTP/HTML et repère les liens WhatsApp explicites (wa.me, api.whatsapp.com/send…). Il extrait uniquement le numéro et le texte encodés dans le lien click-to-chat. Il ne lit aucun message privé, n'envoie rien et n'exécute pas de JavaScript. Utilise uniquement des domaines que tu possèdes ou que tu es autorisé à analyser.</div></div>
+<div class="formbox"><b>Analyser un lien</b><form class="formrow" method="post" action="{{url_for('scan')}}"><input type="url" name="url" placeholder="https://ton-domaine-autorise.com/lien" required><input type="number" name="attempts" min="1" max="10" value="5" style="width:90px" aria-label="Nombre de tentatives"><button>Analyser plusieurs fois</button></form><div class="notice">V4 effectue de 1 à 10 tentatives indépendantes sur le même lien. Chaque résultat est conservé, même si plusieurs tentatives donnent le même numéro. Elle suit jusqu'à 6 redirections HTTP/HTML et repère les liens WhatsApp explicites (wa.me, api.whatsapp.com/send…). Il extrait uniquement le numéro et le texte encodés dans le lien click-to-chat. Il ne lit aucun message privé, n'envoie rien et n'exécute pas de JavaScript. Utilise uniquement des domaines que tu possèdes ou que tu es autorisé à analyser.</div></div>
 <input class="search" id="q" placeholder="Rechercher un numéro, un message ou un domaine…" oninput="filterRows()"><div class="panel"><table id="t"><thead><tr><th>Lien source</th><th>Numéro WhatsApp</th><th>Message prérempli</th><th>Statut</th></tr></thead><tbody>{% for r in rows %}<tr><td><a href="{{r.source_url}}" target="_blank" rel="noopener">Ouvrir le lien source</a><div class="muted">{{r.final_url}}</div></td><td class="phone">{{r.phone or '—'}}</td><td class="message">{{r.message or '—'}}</td><td class="status">{{r.status}}</td></tr>{% else %}<tr><td colspan="4">Aucune analyse pour le moment.</td></tr>{% endfor %}</tbody></table></div>{% for m in get_flashed_messages() %}<div class="flash">{{m}}</div>{% endfor %}</main><script>function filterRows(){let q=document.getElementById('q').value.toLowerCase();document.querySelectorAll('#t tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(q)?'':'none')}</script></body></html>'''
 
 @app.route('/login', methods=['GET', 'POST'])
@@ -186,11 +187,11 @@ def login():
 @login_required
 def home():
     with db() as c:
-        rows = c.execute('SELECT * FROM scans ORDER BY id DESC').fetchall()
-        total = c.execute('SELECT COUNT(*) FROM scans').fetchone()[0]
-        wa_count = c.execute("SELECT COUNT(*) FROM scans WHERE status='WhatsApp détecté'").fetchone()[0]
-        phone_count = c.execute("SELECT COUNT(*) FROM scans WHERE phone<>''").fetchone()[0]
-        msg_count = c.execute("SELECT COUNT(*) FROM scans WHERE message<>''").fetchone()[0]
+        rows = c.execute('SELECT * FROM scan_results ORDER BY id DESC LIMIT 500').fetchall()
+        total = c.execute('SELECT COUNT(*) FROM scan_results').fetchone()[0]
+        wa_count = c.execute("SELECT COUNT(*) FROM scan_results WHERE status='WhatsApp détecté'").fetchone()[0]
+        phone_count = c.execute("SELECT COUNT(*) FROM scan_results WHERE phone<>''").fetchone()[0]
+        msg_count = c.execute("SELECT COUNT(*) FROM scan_results WHERE message<>''").fetchone()[0]
     return render_template_string(DASH, rows=rows, total=total, wa_count=wa_count, phone_count=phone_count, msg_count=msg_count)
 
 @app.post('/scan')
@@ -198,37 +199,41 @@ def home():
 def scan():
     source = request.form.get('url', '').strip()
     try:
-        final, title, phone, message, status, details = scan_link(source)
-        with db() as c:
-            existing = c.execute('SELECT id FROM scans WHERE source_url=? LIMIT 1', (source,)).fetchone()
-            values = (final, status, title, phone, message, details)
-            if existing:
-                c.execute('UPDATE scans SET final_url=?,status=?,title=?,phone=?,message=?,details=? WHERE id=?', values + (existing['id'],))
-            else:
-                c.execute('INSERT INTO scans(source_url,final_url,status,title,phone,message,details) VALUES(?,?,?,?,?,?,?)', (source,) + values)
-        flash('Analyse terminée : ' + status + ((' · ' + phone) if phone else ''))
-    except Exception as e:
-        with db() as c:
-            existing = c.execute('SELECT id FROM scans WHERE source_url=? LIMIT 1', (source,)).fetchone()
-            details = str(e)[:250]
-            if existing:
-                c.execute("UPDATE scans SET status='Erreur',phone='',message='',details=? WHERE id=?", (details, existing['id']))
-            else:
-                c.execute('INSERT INTO scans(source_url,final_url,status,title,phone,message,details) VALUES(?,?,?,?,?,?,?)', (source, '', 'Erreur', '', '', '', details))
-        flash('Analyse impossible : ' + str(e)[:220])
+        attempts = int(request.form.get('attempts', '5'))
+    except (TypeError, ValueError):
+        attempts = 5
+    attempts = max(1, min(attempts, 10))
+    import uuid, time
+    batch_id = uuid.uuid4().hex[:12]
+    successes = 0
+    for number in range(1, attempts + 1):
+        try:
+            final, title, phone, message, status, details = scan_link(source)
+            if phone or message:
+                successes += 1
+            with db() as c:
+                c.execute('INSERT INTO scan_results(source_url,final_url,status,title,phone,message,details,batch_id,attempt) VALUES(?,?,?,?,?,?,?,?,?)',
+                          (source, final, status, title, phone, message, details, batch_id, number))
+        except Exception as e:
+            with db() as c:
+                c.execute('INSERT INTO scan_results(source_url,final_url,status,title,phone,message,details,batch_id,attempt) VALUES(?,?,?,?,?,?,?,?,?)',
+                          (source, '', 'Erreur', '', '', '', str(e)[:250], batch_id, number))
+        if number < attempts:
+            time.sleep(0.4)
+    flash(f'Lot {batch_id} terminé : {attempts} tentatives, {successes} résultat(s) WhatsApp avec numéro ou message.')
     return redirect(url_for('home'))
 
 @app.route('/export.csv')
 @login_required
 def export():
     with db() as c:
-        rows = c.execute('SELECT source_url,final_url,phone,message,status,details FROM scans ORDER BY id DESC').fetchall()
+        rows = c.execute('SELECT source_url,final_url,phone,message,status,details,batch_id,attempt,created_at FROM scan_results ORDER BY id DESC').fetchall()
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(['source_url', 'final_url', 'whatsapp_phone', 'prefilled_message', 'status', 'details'])
+    writer.writerow(['source_url', 'final_url', 'whatsapp_phone', 'prefilled_message', 'status', 'details', 'batch_id', 'attempt', 'created_at'])
     for r in rows:
-        writer.writerow([r['source_url'], r['final_url'], r['phone'], r['message'], r['status'], r['details']])
-    return Response('\ufeff' + out.getvalue(), mimetype='text/csv', headers={'Content-Disposition': 'attachment; filename=linkscope_v3.csv'})
+        writer.writerow([r['source_url'], r['final_url'], r['phone'], r['message'], r['status'], r['details'], r['batch_id'], r['attempt'], r['created_at']])
+    return Response('\ufeff' + out.getvalue(), mimetype='text/csv', headers={'Content-Disposition': 'attachment; filename=linkscope_v4.csv'})
 
 @app.route('/logout')
 def logout():
