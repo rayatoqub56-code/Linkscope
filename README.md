@@ -1,23 +1,22 @@
-# LinkScope V4
+# LinkScope V6 — Supabase
 
-Dashboard Flask pour analyser plusieurs fois un lien de redirection que vous possédez ou êtes explicitement autorisé à tester.
+## Étape 1 — Créer la table
+Dans Supabase > SQL Editor > New query, coller `supabase_schema.sql`, puis Run.
+Cela crée `public.scan_results` et active RLS sans policy publique.
 
-## Nouveautés V4
-- De 1 à 10 tentatives indépendantes sur le même lien (5 par défaut).
-- Chaque résultat est enregistré séparément, y compris si plusieurs tentatives renvoient le même numéro.
-- Conservation de l'historique V2/V3 lors de la migration vers la nouvelle table.
-- Export CSV avec le numéro de tentative, l'identifiant du lot et la date.
+## Étape 2 — Variables Render
+Dans Render > ton service > Environment :
+- `SUPABASE_URL` = URL racine du projet `https://<project-ref>.supabase.co`. L'URL Data API terminant par `/rest/v1/` est aussi acceptée.
+- `SUPABASE_SERVICE_ROLE_KEY` = clé secrète serveur Supabase `sb_secret_...` (ou ancienne service_role JWT).
+Garder `ADMIN_PASSWORD`, `APP_SECRET` et `ALLOWED_HOSTS`. Ne jamais mettre la clé secrète dans GitHub.
 
-## Limites et sécurité
-- Suit jusqu'à 6 redirections HTTP/HTML et repère les URL WhatsApp click-to-chat explicites (`wa.me`, `api.whatsapp.com/send`, etc.).
-- N'exécute pas JavaScript, ne lit pas les conversations WhatsApp et n'envoie aucun message.
-- Les numéros et messages extraits sont uniquement ceux explicitement encodés dans l'URL click-to-chat.
-- Analyse uniquement les domaines inscrits dans `ALLOWED_HOSTS`. N'y inscrivez que des domaines que vous possédez ou êtes autorisé à tester.
-- Les destinations WhatsApp reconnues sont limitées aux domaines officiels connus dans le code. Les IP privées sont bloquées.
-- Chaque lot est limité à 10 tentatives pour éviter les requêtes excessives.
+## Étape 3 — Déployer
+Build: `pip install -r requirements.txt`
+Start: `gunicorn app:app`
+Remplacer les fichiers de l'application par le contenu de ce dossier et Commit changes.
 
-## Déploiement Render
-- Build command : `pip install -r requirements.txt`
-- Start command : `gunicorn app:app`
-- Variables : `ADMIN_PASSWORD`, `APP_SECRET`, `ALLOWED_HOSTS` (domaines séparés par des virgules, sans schéma ni chemin), `DB_PATH` facultatif.
-- Pour conserver les données, attachez un disque persistant Render et configurez par exemple `DB_PATH=/var/data/contacts.db`.
+## Historique V5
+Les nouvelles analyses sont enregistrées dans Supabase. Avant le remplacement, exporter le CSV V5 et le conserver. Les données SQLite stockées uniquement sur le disque éphémère Render ne sont pas automatiquement migrées. Une importation CSV vers Supabase devra être faite séparément.
+
+## Test
+Après déploiement, faire une analyse de test autorisée, actualiser la page et vérifier que le résultat est toujours présent.
