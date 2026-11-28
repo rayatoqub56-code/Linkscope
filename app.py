@@ -353,7 +353,7 @@ const sb=window.supabase.createClient({{url|tojson}},{{key|tojson}});
 async function save(){let {error}=await sb.auth.updateUser({password:pw.value});msg.textContent=error?error.message:"Mot de passe modifié. Reconnecte-toi.";}
 </script>"""
 
-CLIENT_PAGE = r"""<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{background:#0b0e18;color:#fff;font:14px system-ui;margin:0}.wrap{max-width:950px;margin:30px auto;padding:12px}.box{background:#161e31;border:1px solid #253047;border-radius:14px;padding:17px;margin:12px 0}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px;border-bottom:1px solid #34425d;vertical-align:top}a{color:#19d4a3}.muted{color:#9aa8bf;font-size:12px}.msg{overflow-wrap:anywhere}</style><main class="wrap"><div class="box"><b>LinkScope V6 · Espace client</b><p class="muted">{{user.email}} · Discord : {{discord or 'Non renseigné'}}</p><a href="/logout">Déconnexion</a></div><div class="box"><b>Mes résultats attribués</b><p class="muted">Tu peux ouvrir les numéros dans WhatsApp. L'analyse et l'administration sont réservées à l'administrateur.</p><table><tr><th>Numéro</th><th>Message</th><th>Statut</th></tr>{% for r in rows %}<tr><td>{% if r.phone %}<a target="_blank" rel="noopener" href="https://wa.me/{{r.phone|replace('+','')}}?text={{r.message|urlencode}}">{{r.phone}}</a>{% else %}—{% endif %}</td><td class="msg">{{r.message or '—'}}</td><td>{{r.status}}</td></tr>{% else %}<tr><td colspan="3">Aucun résultat attribué pour le moment.</td></tr>{% endfor %}</table></div></main></html>"""
+CLIENT_PAGE = r"""<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{background:#0b0e18;color:#fff;font:14px system-ui;margin:0}.wrap{max-width:950px;margin:30px auto;padding:12px}.box{background:#161e31;border:1px solid #253047;border-radius:14px;padding:17px;margin:12px 0}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px;border-bottom:1px solid #34425d;vertical-align:top}a{color:#19d4a3}.muted{color:#9aa8bf;font-size:12px}.msg{overflow-wrap:anywhere}</style><main class="wrap"><div class="box"><b>LinkScope V6 · Espace client</b><p class="muted">{{user.email}} · Discord : {{discord or 'Non renseigné'}}</p><a href="/logout">Déconnexion</a></div><div class="box"><b>Résultats partagés</b><p class="muted">Tu peux ouvrir les numéros dans WhatsApp. L'analyse et l'administration sont réservées à l'administrateur.</p><table><tr><th>Numéro</th><th>Message</th><th>Statut</th></tr>{% for r in rows %}<tr><td>{% if r.phone %}<a target="_blank" rel="noopener" href="https://wa.me/{{r.phone|replace('+','')}}?text={{r.message|urlencode}}">{{r.phone}}</a>{% else %}—{% endif %}</td><td class="msg">{{r.message or '—'}}</td><td>{{r.status}}</td></tr>{% else %}<tr><td colspan="3">Aucun résultat exploitable pour le moment.</td></tr>{% endfor %}</table></div></main></html>"""
 
 ADMIN_PAGE = r"""<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
 body{background:#0b0e18;color:#fff;font:14px system-ui;margin:0}.wrap{max-width:1400px;margin:25px auto;padding:12px}.box{background:#161e31;border:1px solid #253047;border-radius:14px;padding:16px;margin:12px 0}.menu{font-size:23px;background:#243451;color:white;border:0;padding:7px 13px;border-radius:8px}.drawer{display:none;background:#111a2b;padding:12px}.drawer.show{display:block}.drawer a{display:block;color:#9fc0ff;padding:8px}.top{display:flex;justify-content:space-between;align-items:center}.muted{color:#9aa8bf;font-size:12px}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.num{font-size:24px;font-weight:bold}table{border-collapse:collapse;width:100%;min-width:650px}td,th{text-align:left;padding:10px;border-bottom:1px solid #34425d;vertical-align:top}input,select{background:#0f1627;color:white;padding:9px;border:1px solid #34425d;border-radius:7px}button,.btn{background:#315fc0;color:white;border:0;padding:10px;border-radius:7px}a{color:#8db5ff}.scroll{overflow:auto}.form{display:flex;gap:7px;flex-wrap:wrap}@media(max-width:700px){.cards{grid-template-columns:repeat(2,1fr)}}
@@ -410,7 +410,7 @@ def client():
     update_presence()
     uid = get_user()['id']
     try:
-        rows = sb_list(500, 0) if USE_SUPABASE else []
+        rows = [r for r in sb_list(500, 0) if (r.get('phone') or '').strip() or (r.get('message') or '').strip()] if USE_SUPABASE else []
         p = requests.get(SUPABASE_URL+'/rest/v1/user_profiles',
             headers=sb_headers(), params={'select':'discord_id','user_id':'eq.'+uid,'limit':1}, timeout=15)
         p.raise_for_status()
@@ -444,9 +444,9 @@ def admin():
                 u['online'] = (now-dt).total_seconds() < 120
             except Exception:
                 u['online'] = False
-        rows = sb_list(500)
-        total = sb_count()
-        wa = sb_count({'status':'eq.WhatsApp détecté'})
+        rows = [r for r in sb_list(500) if (r.get('phone') or '').strip() or (r.get('message') or '').strip()]
+        total = len(rows)
+        wa = sum(1 for r in rows if r.get('status') == 'WhatsApp détecté')
     except requests.RequestException:
         app.logger.exception('Admin panel read failed')
         users, rows, total, wa = [], [], 0, 0
