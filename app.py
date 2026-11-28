@@ -357,11 +357,11 @@ CLIENT_PAGE = r"""<!doctype html><html lang="fr"><meta charset="utf-8"><meta nam
 
 ADMIN_PAGE = r"""<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
 body{background:#0b0e18;color:#fff;font:14px system-ui;margin:0}.wrap{max-width:1400px;margin:25px auto;padding:12px}.box{background:#161e31;border:1px solid #253047;border-radius:14px;padding:16px;margin:12px 0}.menu{font-size:23px;background:#243451;color:white;border:0;padding:7px 13px;border-radius:8px}.drawer{display:none;background:#111a2b;padding:12px}.drawer.show{display:block}.drawer a{display:block;color:#9fc0ff;padding:8px}.top{display:flex;justify-content:space-between;align-items:center}.muted{color:#9aa8bf;font-size:12px}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.num{font-size:24px;font-weight:bold}table{border-collapse:collapse;width:100%;min-width:650px}td,th{text-align:left;padding:10px;border-bottom:1px solid #34425d;vertical-align:top}input,select{background:#0f1627;color:white;padding:9px;border:1px solid #34425d;border-radius:7px}button,.btn{background:#315fc0;color:white;border:0;padding:10px;border-radius:7px}a{color:#8db5ff}.scroll{overflow:auto}.form{display:flex;gap:7px;flex-wrap:wrap}@media(max-width:700px){.cards{grid-template-columns:repeat(2,1fr)}}
-</style><main class="wrap"><div class="top"><div><b>LinkScope V6 · Administration</b><p class="muted">{{user.email}}</p></div><div><button class="menu" onclick="drawer.classList.toggle('show')">☰</button> <a href="/logout">Déconnexion</a></div></div><nav id="drawer" class="drawer"><a href="#users">Utilisateurs connectés</a><a href="#scan">Analyse</a><a href="#results">Attribution des résultats</a></nav>
+</style><main class="wrap"><div class="top"><div><b>LinkScope V6 · Administration</b><p class="muted">{{user.email}}</p></div><div><button class="menu" onclick="drawer.classList.toggle('show')">☰</button> <a href="/logout">Déconnexion</a></div></div><nav id="drawer" class="drawer"><a href="#users">Utilisateurs connectés</a><a href="#scan">Analyse</a><a href="#results">Résultats partagés</a></nav>
 <section class="cards"><div class="box">Clients<div class="num">{{users|length}}</div></div><div class="box">En ligne<div class="num">{{online}}</div></div><div class="box">Résultats<div class="num">{{total}}</div></div><div class="box">WhatsApp<div class="num">{{wa}}</div></div></section>
 <section id="users" class="box"><h3>Utilisateurs / présence</h3><div class="scroll"><table><tr><th>E-mail</th><th>ID Discord</th><th>Statut</th><th>Dernière activité</th></tr>{% for u in users %}<tr><td>{{u.email}}</td><td>{{u.discord_id or '—'}}</td><td>{{'En ligne' if u.online else 'Hors ligne'}}</td><td>{{u.last_seen or '—'}}</td></tr>{% else %}<tr><td colspan="4">Aucun client.</td></tr>{% endfor %}</table></div></section>
 <section id="scan" class="box"><h3>Analyser un lien</h3><form class="form" method="post" action="/scan"><input type="url" name="url" placeholder="Lien à analyser" required style="flex:1"><input type="number" name="attempts" value="5" min="1" max="50"><button>Analyser</button></form></section>
-<section id="results" class="box"><h3>Attribuer les résultats</h3><div class="scroll"><table><tr><th>ID</th><th>Numéro</th><th>Message</th><th>Client</th><th>Action</th></tr>{% for r in rows %}<tr><td>{{r.id}}</td><td>{{r.phone or '—'}}</td><td>{{r.message or '—'}}</td><td>{{r.assigned or 'Non attribué'}}</td><td><form class="form" method="post" action="/assign/{{r.id}}"><select name="user_id"><option value="">Non attribué</option>{% for u in users %}<option value="{{u.user_id}}" {{'selected' if r.user_id==u.user_id else ''}}>{{u.email}}</option>{% endfor %}</select><button>OK</button></form></td></tr>{% endfor %}</table></div></section>{% for m in get_flashed_messages() %}<p>{{m}}</p>{% endfor %}</main></html>"""
+<section id="results" class="box"><h3>Résultats partagés</h3><p class="muted">Tous les clients inscrits voient automatiquement les mêmes résultats.</p><div class="scroll"><table><tr><th>ID</th><th>Numéro</th><th>Message</th></tr>{% for r in rows %}<tr><td>{{r.id}}</td><td>{{r.phone or '—'}}</td><td>{{r.message or '—'}}</td></tr>{% else %}<tr><td colspan="3">Aucun résultat.</td></tr>{% endfor %}</table></div></section>{% for m in get_flashed_messages() %}<p>{{m}}</p>{% endfor %}</main></html>"""
 
 @app.route('/login')
 def login():
@@ -410,7 +410,7 @@ def client():
     update_presence()
     uid = get_user()['id']
     try:
-        rows = sb_list(500, 0, uid) if USE_SUPABASE else []
+        rows = sb_list(500, 0) if USE_SUPABASE else []
         p = requests.get(SUPABASE_URL+'/rest/v1/user_profiles',
             headers=sb_headers(), params={'select':'discord_id','user_id':'eq.'+uid,'limit':1}, timeout=15)
         p.raise_for_status()
@@ -445,21 +445,12 @@ def admin():
             except Exception:
                 u['online'] = False
         rows = sb_list(500)
-        names = {u['user_id']:u['email'] for u in users}
-        for r in rows:
-            r['assigned'] = names.get(r.get('user_id'), '')
         total = sb_count()
         wa = sb_count({'status':'eq.WhatsApp détecté'})
-    except requests.RequestException as e:
-        response = getattr(e, 'response', None)
-        status = getattr(response, 'status_code', 'inconnu')
-        body = (getattr(response, 'text', '') or '')[:1200]
-        app.logger.exception(
-            'Admin panel read failed | HTTP=%s | Supabase response=%s',
-            status, body
-        )
+    except requests.RequestException:
+        app.logger.exception('Admin panel read failed')
         users, rows, total, wa = [], [], 0, 0
-        flash(f'Erreur Supabase (HTTP {status}). Consulte les logs Render pour le détail.')
+        flash('Erreur Supabase : vérifie les tables et les clés Render.')
     return render_template_string(ADMIN_PAGE, users=users, rows=rows, total=total,
         wa=wa, online=sum(1 for u in users if u['online']), user=get_user())
 
