@@ -450,10 +450,16 @@ def admin():
             r['assigned'] = names.get(r.get('user_id'), '')
         total = sb_count()
         wa = sb_count({'status':'eq.WhatsApp détecté'})
-    except requests.RequestException:
-        app.logger.exception('Admin panel read failed')
+    except requests.RequestException as e:
+        response = getattr(e, 'response', None)
+        status = getattr(response, 'status_code', 'inconnu')
+        body = (getattr(response, 'text', '') or '')[:1200]
+        app.logger.exception(
+            'Admin panel read failed | HTTP=%s | Supabase response=%s',
+            status, body
+        )
         users, rows, total, wa = [], [], 0, 0
-        flash('Erreur Supabase : vérifie les tables et les clés Render.')
+        flash(f'Erreur Supabase (HTTP {status}). Consulte les logs Render pour le détail.')
     return render_template_string(ADMIN_PAGE, users=users, rows=rows, total=total,
         wa=wa, online=sum(1 for u in users if u['online']), user=get_user())
 
